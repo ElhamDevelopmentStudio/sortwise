@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "icm-architect": {
+      "commit": "8bc2f5610d3843b3ffa31a142effe6b6337fef3c",
+      "computedHash": "e780a66adf7643d3e13649d4abb85cac84491f265595f3b618a4b5f012522e60",
+      "skillPath": "SKILL.md",
+      "source": "RinDig/icm-architect",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
