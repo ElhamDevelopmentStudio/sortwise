@@ -1,0 +1,247 @@
+name: Release Installers
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. 0.2.0). Leave empty to auto-bump patch if tag exists."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Build & Tests
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck & build frontend
+        run: npm run build
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test
+
+  prepare-release:
+    name: Determine Version & Create Draft Release
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      release_id: ${{ steps.create_release.outputs.release_id }}
+      upload_url: ${{ steps.create_release.outputs.upload_url }}
+    steps:
+      - name: Checkout repository (with tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const { execSync } = require("child_process");
+
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            let base = (process.env.INPUT_VERSION || "").trim().replace(/^v/, "") || pkg.version;
+
+            const tagsRaw = execSync("git tag --list \"v*\"", { encoding: "utf8" }).trim();
+            const existingTags = new Set(tagsRaw ? tagsRaw.split(/\r?\n/).filter(Boolean) : []);
+
+            const parseSemver = (v) => {
+              const m = v.replace(/^v/, "").match(/^(\d+)\.(\d+)\.(\d+)$/);
+              return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+            };
+
+            let target = base;
+            if (existingTags.has("v" + target)) {
+              let best = parseSemver(target) || [0, 1, 0];
+              for (const t of existingTags) {
+                const parsed = parseSemver(t);
+                if (!parsed) continue;
+                if (
+                  parsed[0] > best[0] ||
+                  (parsed[0] === best[0] && parsed[1] > best[1]) ||
+                  (parsed[0] === best[0] && parsed[1] === best[1] && parsed[2] > best[2])
+                ) {
+                  best = parsed;
+                }
+              }
+              target = `${best[0]}.${best[1]}.${best[2] + 1}`;
+            }
+
+            const tag = `v${target}`;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${target}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=${tag}\n`);
+            console.log(`Selected release version: ${target} (tag: ${tag})`);
+          '
+
+      - name: Create draft GitHub Release
+        id: create_release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = "${{ steps.version.outputs.tag }}";
+            const version = "${{ steps.version.outputs.version }}";
+            const { data: release } = await github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: tag,
+              target_commitish: context.sha,
+              name: `Sortwise ${tag}`,
+              body: `Automated desktop installer release for **Sortwise ${version}**.\n\nDownload the installer for your operating system from the **Assets** section below.`,
+              draft: true,
+              prerelease: false,
+              generate_release_notes: true,
+            });
+            core.setOutput("release_id", String(release.id));
+            core.setOutput("upload_url", release.upload_url);
+
+  build-installers:
+    name: Build Installer (${{ matrix.label }})
+    needs: prepare-release
+    fail-fast: false
+    strategy:
+      matrix:
+        include:
+          - label: Windows x64
+            platform: windows-latest
+            args: ""
+          - label: macOS Apple Silicon
+            platform: macos-latest
+            args: "--target aarch64-apple-darwin"
+          - label: Linux x64
+            platform: ubuntu-22.04
+            args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync version into manifests
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const v = process.env.RELEASE_VERSION;
+
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = v;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+
+            const conf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            conf.version = v;
+            fs.writeFileSync("src-tauri/tauri.conf.json", JSON.stringify(conf, null, 2) + "\n");
+
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8")
+              .replace(/^version\s*=\s*"[^"]+"/m, `version = "${v}"`);
+            fs.writeFileSync("src-tauri/Cargo.toml", cargo);
+          '
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build and upload Tauri installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          args: ${{ matrix.args }}
+
+  publish-and-update-readme:
+    name: Publish Release & Update README Downloads
+    needs: [prepare-release, build-installers]
+    if: always() && needs.prepare-release.result == 'success' && (needs.build-installers.result == 'success' || needs.build-installers.result == 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Publish release & update README accordion
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: node .github/scripts/update-readme-releases.mjs
+
+      - name: Commit updated README and version to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): publish ${{ needs.prepare-release.outputs.tag }} and update downloads [skip ci]"
+            git push origin HEAD:main
+          fi
